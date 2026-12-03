@@ -223,3 +223,5 @@ __marimo__/
 .streamlit/secrets.toml
 /tests/*
 !/tests/test_poisson_g_sweep.py
+!/tests/test_lorentzian.py
+!/tests/test_lorentzian_sigma.py

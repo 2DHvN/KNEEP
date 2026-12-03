@@ -57,7 +57,7 @@ class DatasetConfig:
     burn_steps: int = 4_000
     production_steps: int = 8_192
     sample_every: int = 8
-    blocks: int = 8
+    blocks: int = 8  # Legacy metadata; current generation/evaluation do not partition by blocks.
     train_trajectories: int = 4
     validation_trajectories: int = 2
     test_trajectories: int = 3
@@ -97,10 +97,10 @@ class DatasetConfig:
             raise ValueError("production, sampling, and trajectory counts must be positive")
         if not 0 <= self.movie_trajectories <= self.test_trajectories or self.movie_window_steps < 1:
             raise ValueError("movie_trajectories must lie in [0,test_trajectories]; movie_window_steps must be positive")
-        if self.production_steps % (self.sample_every * self.blocks):
-            raise ValueError("production_steps must be divisible by sample_every * blocks")
-        if self.production_steps // (self.sample_every * self.blocks) < 2:
-            raise ValueError("at least two saved EP intervals per time block are needed")
+        if self.production_steps % self.sample_every:
+            raise ValueError("production_steps must be divisible by sample_every")
+        if self.production_steps // self.sample_every < 2:
+            raise ValueError("at least two saved EP intervals per trajectory are needed")
         for name in ("dx", "dt", "a", "b", "kappa", "lam", "zeta", "mobility", "D", "mean", "strength"):
             if not math.isfinite(getattr(self, name)):
                 raise ValueError(f"{name} must be finite")

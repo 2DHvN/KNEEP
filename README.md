@@ -427,3 +427,142 @@ run is long; a CPU smoke check is:
 ```bash
 python scripts/lramb_g_steady.py --g 0 0.5 --trajectories 2 --n 8 --radius 2 --movie-format gif --burn-time 0.04 --production-time 0.06 --diagnostic-every 2 --movie-every 2 --device cpu --output results/g_steady_smoke
 ```
+
+
+### Active EPR versus sampling interval
+
+`lramb_sampling_epr.py` integrates once at fixed dt, then computes endpoint
+midpoint active-only EP for several observation strides on the same paths.
+It does not sum fine-step EP to manufacture coarse-step estimates.
+
+```bash
+python scripts/lramb_sampling_epr.py --sampling-intervals 1 2 4 8 16 32 64 --g 0 --device auto
+```
+
+Defaults: dt=0.01, burn time=20000, requested production time=1000,
+5 trajectories, n=64, tanh radius=16, a=-0.25, b=0.25, kappa=1,
+lambda=1, zeta=0, D=0.1, ell=2. All are CLI options (see --help).
+`--g` can accept multiple values; all g/replica fields are batched.
+`--strides` is an alias of `--sampling-intervals`. Baseline stride 1 is always
+included. `--graph-steps` accelerates CUDA burn-in only; production streams
+fine-step fields and retains just the latest endpoint for each stride.
+
+For stride k, each increment is
+`-dx^2/D * sum(mu_active_eff((phi(t)+phi(t+k*dt))/2) * (phi(t+k*dt)-phi(t)))`.
+The sum of these increments divided by the common duration is time-average
+EPR. The effective potential includes the solver's lattice-operator correction
+and any configured zeta term. No conservative or system-entropy term is added.
+
+All strides start at the burn-in endpoint and use exactly the same duration.
+Production is shortened to the largest multiple of lcm(strides) no larger than
+requested; the discarded tail is printed and recorded. If that leaves zero
+steps, the script rejects the settings. For arbitrary large coprime strides,
+increase duration or select strides with a smaller common multiple.
+
+Output in `results/sampling_epr`:
+
+- `epr_vs_sampling.png`: mean +/- independent-trajectory SEM for each g.
+- `epr_difference_vs_sampling.png`: paired difference from the dt estimate,
+  with SEM across the same independent trajectories.
+- `epr_ratio_vs_sampling.png`: ratio of ensemble means (NaN when the baseline
+  magnitude is <=1e-12; no unstable division by individual trajectory rates).
+- `field_fluctuation.png`: spatial variance through burn-in and production.
+- `sampling_summary.csv`, `sampling_epr.npz`, `config.json`: scalar summaries,
+  per-trajectory total EP/EPR, diagnostics and resolved parameters.
+
+Use a new output for a new simulation. `--plot-only --output PATH` redraws
+saved data without simulation. This diagnoses observation-interval dependence
+at fixed simulation dt; it does not establish integrator convergence or prove
+stationarity. Baseline k=1 remains a finite-dt reference, not exact truth.
+
+## Lorentzian active kernel
+
+The screened mediator solves `(-laplacian + ell^-2) psi = phi - mean(phi)` on
+the periodic grid. The multiplier is `1 / (q_lattice^2 + ell^-2)` for each
+nonzero mode of the LRAMB nine-point Laplacian. The zero mode is set to zero.
+The active chemical potential is `lam * |grad phi|² + g * |grad psi|²`.
+Both terms use the LRAMB isotropic active stencil. The midpoint reference
+includes the active-to-noise mobility correction and integrates over the
+whole box at every production step.
+
+Run from KNEEP with its sibling LRAMB checkout, or supply `--lramb-root`.
+These commands exercise the full workflow on small datasets:
+
+```shell
+python scripts/lorentzian_kneep_single.py --quick
+python scripts/lorentzian_steady_g.py --quick --ell 8 --D .05 .1 --g -.02 0 .02
+python scripts/lorentzian_kneep_g.py --quick --ell 8 --D .1 --g -.02 0 .02
+python scripts/lorentzian_kneep_l.py --quick --g .01 --ell 4 8 16
+```
+
+Omit `--quick` for the 64 × 64 configuration with 2,000,000 burn-in steps.
+The default learned branches then span R = 0 through 6. The simulation seed
+is shared across sweep conditions for paired comparisons. Training,
+validation, held-out evaluation and the steady reference use separate noise
+streams. Each KNEEP condition gets its own fit. Use `--help` to change the
+simulation duration, sampling stride, network size or training budget.
+
+- **steady_g** saves the mean active EPR versus g for each D, plus time series
+  of spatial variance and mean cluster area through burn-in and production.
+  Cluster area is the occupied area above the threshold divided by the number
+  of periodically connected 4-neighbor components. The dashed line marks the
+  end of burn-in.
+- **kneep_single** saves the training and validation losses, held-out midpoint
+  and KNEEP EPR, the shell spectrum, and the validation-best checkpoint.
+- **kneep_g** reads the steady reference at matching physical parameters and
+  burn-in. Use `--steady-dir PATH` for a custom baseline. The upper panel shows
+  the reference, learned total, and signed R ≤ 1 and R ≥ 2 contributions. The
+  lower panel reports total/reference and local/total using ensemble means.
+  A zero denominator gives NaN. Locality here describes fitted KNEEP branches.
+- **kneep_l** overlays the time- and trajectory-averaged held-out EPR per
+  Chebyshev shell R (in lattice cells), one curve per screening length.
+  Spectra and recovery curves are also saved as CSV. Error bars and bands
+  summarize variation across independent trajectories (one SEM at fixed fit).
+
+Each script writes under `results/lorentzian_<experiment>` with a separate
+`_quick` directory for smoke runs. `--output PATH` selects a different folder.
+An identical rerun reuses finished conditions. `--plot-only --output PATH`
+redraws the figures from saved measurements.
+
+### Physical source-distance spectrum in a droplet
+
+From the KNEEP root:
+
+```shell
+python scripts/lorentzian_sigma_distance.py --n 32 --radius 8 --g .02 --ell 8 --D .1 --members 8 --burn-steps 4096 --production-steps 4096 --shell-width 2 --output results/sigma_distance_pilot
+python scripts/lorentzian_sigma_distance.py --plot-only --output results/sigma_distance_pilot
+```
+
+At each solver midpoint, split the periodic gradient Green kernel into
+Euclidean minimum-image annuli, including the corners of the lattice.
+Convolving each annulus with the mean-subtracted density gives a vector
+`A_R`; their sum is `A = grad(psi)`. The signed contribution to the active
+potential is `g A_R · A`. This shares cross terms equally between their two
+source distances. Shells add to the nonlocal term for any field. The local
+activity proportional to lambda is excluded from the measured quantity and
+still acts in the dynamics. No KNEEP fitting is needed.
+
+`sigma_distance_solver.png` shows the per-shell midpoint EP, with the same
+active-to-noise mobility correction as the steady EPR estimator. The weight
+is `-(dx²/D) mask * dphi` at the receiving site. The correction acts on the
+shell potential before applying this weight. `sigma_distance_unprojected.png`
+uses the unprojected dot product from the note, with the same EP prefactor.
+Both use source distances in physical length units. Each ordinate is the
+contribution of the entire bin; summing bins recovers the corresponding rate.
+
+Receiving masks follow the largest periodic 4-connected dense component of
+the smoothed midpoint field. The core is a disk around its deepest interior
+point with radius `--core-fraction` times its inradius, excluding the interface.
+The interface covers both sides of its contour within `--interface-width`
+(half-width, in physical length units). Smoothing affects only region selection.
+`droplet_masks.png` shows the last midpoint and masks for the first trajectory.
+
+For each trajectory the regional curve divides signed accumulated EP by the
+region's total area-time exposure. The figure averages these densities across
+trajectories with positive exposure and shows one trajectory SEM. The CSV also
+reports the integrated regional EPR (EP divided by production time). The NPZ
+contains the shell increments accumulated over the run, direct nonlocal EP,
+per-member area-time, occupied step counts and maximum single-step sum
+residuals. A missing region gives an undefined density. These conditional
+profiles describe receiving sites along a trajectory; the example run uses
+a finite observation window.

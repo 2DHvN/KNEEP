@@ -1,0 +1,99 @@
+"""Simulation and held-out KNEEP evaluation shared by the Lorentzian scripts."""
+from argparse import Namespace
+from dataclasses import asdict
+import math
+import time
+
+import numpy as np
+import torch
+
+from models.lorentzian import LorentzianStepper
+from scripts.lramb_g_steady import Chunk, cluster_area, tanh_droplet
+from utils.training import TrainingConfig, predict_epr_branch_increments, train_model
+
+
+@torch.inference_mode()
+def simulate(p, args, device, members, seed, *, diagnostics=False, video=False, measure_ep=True):
+    stepper = LorentzianStepper(p, device, args.lramb_root)
+    # tanh_droplet expects the optional mean-shift argument used by the older CLI.
+    initial = tanh_droplet(Namespace(**asdict(p), mean=None))
+    phi = torch.as_tensor(initial, device=device).repeat(members, 1, 1)
+    rng = torch.Generator(device=device).manual_seed(seed)
+    times, variance, areas = [], [], []
+    frames = None
+    if video:
+        frames = torch.empty((members, args.production_steps // args.sample_every + 1,
+                              1, p.n, p.n), dtype=torch.float32, device="cpu")
+
+    def observe(step, field):
+        fields = field.cpu().numpy()
+        times.append(p.dt * step)
+        variance.append(fields.var(axis=(-2, -1)))
+        areas.append([cluster_area(f, args.cluster_threshold, p.dx) for f in fields])
+
+    if diagnostics:
+        observe(0, phi)
+    for production, steps in ((False, args.burn_steps), (True, args.production_steps)):
+        if production and video:
+            frames[:, 0, 0].copy_(phi)
+        if steps == 0:
+            continue
+        # Each graph ends exactly on observations and phase boundaries.
+        chunk = math.gcd(steps, args.graph_steps) if device.type == "cuda" and args.graph_steps else 1
+        if diagnostics:
+            chunk = math.gcd(chunk, args.diagnostic_every)
+        if production and video:
+            chunk = math.gcd(chunk, args.sample_every)
+        runner = Chunk(stepper, phi, rng, chunk, production and measure_ep,
+                       device.type == "cuda" and args.graph_steps > 0)
+        next_report = time.monotonic() + 60
+        for done in range(chunk, steps + 1, chunk):
+            runner.run()
+            if diagnostics and (done % args.diagnostic_every == 0 or done == steps):
+                observe(done + (args.burn_steps if production else 0), runner.phi)
+            if production and video and done % args.sample_every == 0:
+                frames[:, done // args.sample_every, 0].copy_(runner.phi)
+            if done % 10000 == 0 or done == steps:
+                if bool(runner.bad):
+                    raise FloatingPointError(f"Unstable field at step {done}, g={p.g}, D={p.D}, ell={p.ell}")
+            if time.monotonic() >= next_report:
+                phase = "production" if production else "burn-in"
+                print(f"{phase}: {done:,}/{steps:,} steps", flush=True)
+                next_report = time.monotonic() + 60
+        phi = runner.phi
+    rate = runner.ep.cpu().numpy() / (args.production_steps * p.dt)
+    if not np.isfinite(rate).all():
+        raise FloatingPointError("Nonfinite midpoint EPR")
+    return frames, dict(reference_epr=rate, time=np.asarray(times),
+                        spatial_variance=np.asarray(variance), cluster_area=np.asarray(areas))
+
+
+def fit_condition(folder, p, args, device):
+    videos = []
+    for split, members in enumerate((args.train_members, args.validation_members, args.test_members)):
+        frames, measurements = simulate(p, args, device, members, args.seed + split,
+                                        video=True, measure_ep=(split == 2))
+        videos.append(frames)
+    train, validation, test = videos
+    config = TrainingConfig(iterations=args.iterations, validate_every=min(args.iterations, args.validate_every),
+                            train_batch_size=args.batch_size, validation_batch_size=args.batch_size,
+                            prediction_batch_size=args.batch_size)
+    result = train_model(train, validation, config, model_seed=args.fit_seed, device=device,
+                         n_components=1, max_distance=args.max_distance, hidden_channels=args.width,
+                         hidden_layers=args.depth)
+    if not math.isfinite(result.best_validation_loss):
+        raise FloatingPointError("Nonfinite validation loss")
+    scores = predict_epr_branch_increments(result, test, config.prediction_batch_size, device)
+    scores = scores.reshape(args.test_members, test.shape[1] - 1, args.max_distance + 1)
+    # The existing global KNEEP score is an entropy increment, already spatially reduced.
+    shells = scores.mean(axis=1, dtype=np.float64) / (p.dt * args.sample_every)
+    if not np.isfinite(shells).all():
+        raise FloatingPointError("Nonfinite held-out shell EPR")
+    torch.save(dict(model_state=result.model.state_dict(), mean=result.mean, std=result.std,
+                    best_iteration=result.best_iteration, training=asdict(config),
+                    model=dict(n_components=1, max_distance=args.max_distance,
+                               hidden_channels=args.width, hidden_layers=args.depth)),
+               folder / "best.pt")
+    np.savez(folder / "observables.npz", shell_epr=shells,
+             reference_epr=measurements["reference_epr"], iterations=result.history_iterations,
+             train_loss=result.train_losses, validation_loss=result.validation_losses)
