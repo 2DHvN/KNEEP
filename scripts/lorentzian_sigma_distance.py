@@ -29,7 +29,6 @@ def parse_args():
     parser.add_argument("--production-steps", type=int, default=4096)
     parser.add_argument("--members", type=int, default=5)
     parser.add_argument("--seed", type=int, default=1704)
-    parser.add_argument("--shell-width", type=float, help="Euclidean source-distance bin width (default dx)")
     parser.add_argument("--smoothing", type=float, default=1., help="mask-only Gaussian smoothing length")
     parser.add_argument("--threshold", type=float, default=0., help="dense-phase threshold after smoothing")
     parser.add_argument("--core-fraction", type=float, default=.4, help="core radius / droplet inradius")
@@ -49,11 +48,10 @@ def measure(args):
     if args.radius is None:
         args.radius = args.n * args.dx / 4
     p = Physics(**{key: getattr(args, key) for key in Physics.__dataclass_fields__})
-    width = p.dx if args.shell_width is None else args.shell_width
-    if (not np.isfinite([width, args.smoothing, args.interface_width, args.core_fraction, args.threshold]).all()
-            or width <= 0 or args.smoothing < 0 or args.interface_width < p.dx / 2
+    if (not np.isfinite([args.smoothing, args.interface_width, args.core_fraction, args.threshold]).all()
+            or args.smoothing < 0 or args.interface_width < p.dx / 2
             or not 0 < args.core_fraction < 1):
-        raise ValueError("Check shell width, mask smoothing, interface half-width (>= dx/2), and core fraction")
+        raise ValueError("Check mask smoothing, interface half-width (>= dx/2), and core fraction")
     if min(args.production_steps, args.members, args.cpu_threads) < 1 or args.burn_steps < 0:
         raise ValueError("Invalid duration, ensemble size or thread count")
     torch.set_num_threads(args.cpu_threads)
@@ -61,7 +59,7 @@ def measure(args):
     if device.type == "cuda":
         torch.cuda.set_device(device)
     stepper = LorentzianStepper(p, device, args.lramb_root)
-    shells = SourceDistanceEP(stepper, width)
+    shells = SourceDistanceEP(stepper)
     initial = tanh_droplet(argparse.Namespace(**asdict(p), mean=None))
     phi = torch.as_tensor(initial, device=device).repeat(args.members, 1, 1)
     rng = torch.Generator(device=device).manual_seed(args.seed)
@@ -105,10 +103,10 @@ def measure(args):
     torch.testing.assert_close(ep.sum(-1), direct, rtol=2e-10, atol=1e-10)
     cpu = lambda tensor: tensor.cpu().numpy()
     settings = {key: str(v) if isinstance(v, Path) else v for key, v in vars(args).items()}
-    settings.update(shell_width=width, device=str(device))
+    settings.update(shell_metric="periodic_chebyshev_cells", device=str(device))
     return dict(settings=json.dumps(settings), ep=cpu(ep), direct_ep=cpu(direct),
                 max_step_residual=cpu(max_step_residual), area_time=cpu(site_steps) * p.dx**2 * p.dt,
-                occupied_steps=cpu(occupied_steps), edges=shells.edges, offsets_per_shell=shells.counts,
+                occupied_steps=cpu(occupied_steps), shell_radius=shells.radii, offsets_per_shell=shells.counts,
                 region_names=REGIONS, conventions=CONVENTIONS,
                 final_midpoint=fields[0], final_masks=mask_np[0])
 
@@ -127,15 +125,25 @@ def render(folder, data):
     import matplotlib.pyplot as plt
     from matplotlib.colors import ListedColormap
     cfg = json.loads(str(data["settings"]))
-    edges = data["edges"]
-    centers = (edges[:-1] + edges[1:]) / 2
+    if "shell_radius" in data:
+        centers = data["shell_radius"]
+        coordinates = centers[:, None]
+        columns = ["R"]
+        xlabel = "Chebyshev shell R (lattice cells)"
+    else:
+        # Previously saved Euclidean spectra retain their original bin labels.
+        edges = data["edges"]
+        coordinates = np.column_stack((edges[:-1], edges[1:]))
+        centers = coordinates.mean(axis=1)
+        columns = ["r_low", "r_high"]
+        xlabel = "Source separation (periodic Euclidean distance)"
     ep = data["ep"]
     exposure = data["area_time"][:, None, :, None]
     density = np.divide(ep, exposure, out=np.full_like(ep, np.nan), where=exposure > 0)
     duration = cfg["dt"] * cfg["production_steps"]
     with (folder / "sigma_distance.csv").open("w", newline="", encoding="utf-8") as stream:
         writer = csv.writer(stream)
-        writer.writerow(["convention", "region", "r_low", "r_high", "offsets", "members_with_region",
+        writer.writerow(["convention", "region", *columns, "offsets", "members_with_region",
                          "mean_epr_per_area", "trajectory_sem_per_area", "mean_integrated_epr"])
         for c, convention in enumerate(CONVENTIONS):
             fig, ax = plt.subplots(figsize=(7.5, 4.3))
@@ -143,13 +151,13 @@ def render(folder, data):
                 mean, sem = ensemble(density[:, c, j])
                 integrated = ep[:, c, j].mean(0) / duration
                 members = np.count_nonzero(data["area_time"][:, j])
-                writer.writerows((convention, region, edges[i], edges[i+1], data["offsets_per_shell"][i],
+                writer.writerows((convention, region, *coordinates[i], data["offsets_per_shell"][i],
                                   members, mean[i], sem[i], integrated[i]) for i in range(len(mean)))
                 if region != "box" and members:
                     ax.errorbar(centers, mean, yerr=sem if members > 1 else None, capsize=2,
                                 marker="o", ms=3.5, label=region.capitalize())
             ax.axhline(0, color=".5", lw=.8)
-            ax.set(xlabel="Source separation (periodic Euclidean distance)",
+            ax.set(xlabel=xlabel,
                    ylabel="Signed nonlocal EPR / receiving area, per shell",
                    title=f'{convention.capitalize()} midpoint EP     g={cfg["g"]:g}, ell={cfg["ell"]:g}, D={cfg["D"]:g}')
             if ax.get_legend_handles_labels()[0]:

@@ -529,13 +529,13 @@ redraws the figures from saved measurements.
 From the KNEEP root:
 
 ```shell
-python scripts/lorentzian_sigma_distance.py --n 32 --radius 8 --g .02 --ell 8 --D .1 --members 8 --burn-steps 4096 --production-steps 4096 --shell-width 2 --output results/sigma_distance_pilot
+python scripts/lorentzian_sigma_distance.py --n 32 --radius 8 --g .02 --ell 8 --D .1 --members 8 --burn-steps 4096 --production-steps 4096 --output results/sigma_distance_pilot
 python scripts/lorentzian_sigma_distance.py --plot-only --output results/sigma_distance_pilot
 ```
 
 At each solver midpoint, split the periodic gradient Green kernel into
-Euclidean minimum-image annuli, including the corners of the lattice.
-Convolving each annulus with the mean-subtracted density gives a vector
+Chebyshev shells R = max(|dx_cells|, |dy_cells|) using periodic minimum-image offsets.
+Convolving each shell with the mean-subtracted density gives a vector
 `A_R`; their sum is `A = grad(psi)`. The signed contribution to the active
 potential is `g A_R · A`. This shares cross terms equally between their two
 source distances. Shells add to the nonlocal term for any field. The local
@@ -547,7 +547,7 @@ active-to-noise mobility correction as the steady EPR estimator. The weight
 is `-(dx²/D) mask * dphi` at the receiving site. The correction acts on the
 shell potential before applying this weight. `sigma_distance_unprojected.png`
 uses the unprojected dot product from the note, with the same EP prefactor.
-Both use source distances in physical length units. Each ordinate is the
+Both use integer shell radii in lattice cells. Each ordinate is the
 contribution of the entire bin; summing bins recovers the corresponding rate.
 
 Receiving masks follow the largest periodic 4-connected dense component of

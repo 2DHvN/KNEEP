@@ -130,19 +130,18 @@ def droplet_masks(field, dx, smoothing, threshold, interface_width, core_fractio
 
 
 class SourceDistanceEP:
-    """Periodic Euclidean annuli of the actual discrete gradient Green kernel."""
-    def __init__(self, stepper, width):
+    """Periodic Chebyshev shells in lattice cells of the actual discrete gradient Green kernel."""
+    def __init__(self, stepper):
         self.stepper = stepper
         n = stepper.base.n
         impulse = stepper.multiplier.new_zeros((n, n))
         impulse[0, 0] = 1.
         self.kernel = torch.stack(stepper.base.gradient(stepper.mediator(impulse)))
         coord = np.arange(n)
-        offset = np.minimum(coord, n - coord) * stepper.dx
-        radius = np.hypot(offset[:, None], offset[None, :])
-        shell = np.floor(radius / width).astype(np.int64)
+        offset = np.minimum(coord, n - coord)
+        shell = np.maximum(offset[:, None], offset[None, :])
         self.counts = np.bincount(shell.ravel())
-        self.edges = np.arange(len(self.counts) + 1) * width
+        self.radii = np.arange(len(self.counts))
         self.shell = torch.as_tensor(shell.ravel(), device=impulse.device)
 
     def increments(self, mid, delta, masks):
