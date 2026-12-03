@@ -18,10 +18,10 @@ class Physics:
     a: float = -.25
     b: float = .25
     kappa: float = 1.
-    lam: float = 1.
+    lam: float = 0
     mobility: float = 1.
     radius: float = 16.
-    D: float = .1
+    D: float = 0.01
     g: float = .01
     ell: float = 8.
 

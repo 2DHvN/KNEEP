@@ -15,6 +15,7 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from models.lorentzian import CONVENTIONS, LorentzianStepper, Physics, REGIONS, SourceDistanceEP, droplet_masks
+from utils.lorentzian_parallel import devices_for, dispatch, member_batches
 from scripts.lramb_g_steady import Chunk, tanh_droplet
 from scripts.lramb_poisson_range import _device
 
@@ -34,6 +35,7 @@ def parse_args():
     parser.add_argument("--core-fraction", type=float, default=.4, help="core radius / droplet inradius")
     parser.add_argument("--interface-width", type=float, default=1.5, help="interface half-width in length units")
     parser.add_argument("--device", default="auto")
+    parser.add_argument("--num-gpus", type=int, default=1, help="split the ensemble across visible GPUs")
     parser.add_argument("--cpu-threads", type=int, default=1)
     parser.add_argument("--lramb-root", type=Path)
     parser.add_argument("--plot-only", action="store_true")
@@ -172,6 +174,30 @@ def render(folder, data):
     plt.close(fig)
 
 
+def _measure_batch(job, device):
+    args, members, shard = job
+    local = argparse.Namespace(**vars(args))
+    local.device, local.members, local.seed = str(device), members, args.seed + shard
+    return measure(local)
+
+
+def measure_parallel(args):
+    devices = devices_for(_device(args.device), args.num_gpus)
+    if args.members < 1:
+        raise ValueError("--members must be positive")
+    sizes = member_batches(args.members, len(devices))
+    jobs = [(args, size, shard) for shard, size in enumerate(sizes)]
+    parts = dispatch(_measure_batch, jobs, devices, args.cpu_threads)
+    data = dict(parts[0])
+    for key in ("ep", "direct_ep", "area_time", "occupied_steps", "max_step_residual"):
+        data[key] = np.concatenate([part[key] for part in parts], axis=0)
+    settings = json.loads(data["settings"])
+    settings.update(members=args.members, batch_sizes=sizes,
+                    devices=devices[:len(sizes)], batch_seeds=[args.seed+i for i in range(len(sizes))])
+    data["settings"] = json.dumps(settings)
+    return data
+
+
 def main():
     args = parse_args()
     folder = args.output.resolve()
@@ -179,7 +205,7 @@ def main():
     if not args.plot_only:
         if path.exists():
             raise FileExistsError(f"Choose a new output or redraw with --plot-only: {path}")
-        data = measure(args)
+        data = measure_parallel(args)
         folder.mkdir(parents=True, exist_ok=True)
         with NamedTemporaryFile(dir=folder, suffix=".npz", delete=False) as temp:
             np.savez_compressed(temp, **data)

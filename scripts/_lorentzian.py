@@ -6,16 +6,18 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+import numpy as np
 import torch
 
 from models.lorentzian import Physics
 from models.lramb_poisson import _atomic_json, _lramb_module
 from scripts.lramb_poisson_range import _device
 from utils.lorentzian_experiments import fit_condition, simulate
+from utils.lorentzian_parallel import devices_for, dispatch, member_batches
 from utils.lorentzian_plots import render, steady_reference
 
 ROOT = Path(__file__).resolve().parents[1]
-G_GRID = [-.02, -.01, 0., .01, .02]
+G_GRID = [-0.5, -0.4, -0.3, -0.2, -0.1, 0, 0.1, 0.2, 0.3, 0.4, 0.5]
 
 
 def parse_args(mode, argv):
@@ -32,6 +34,7 @@ def parse_args(mode, argv):
     parser.add_argument("--output", type=Path)
     parser.add_argument("--lramb-root", type=Path, help="defaults to sibling LRAMB repository")
     parser.add_argument("--device", default="auto")
+    parser.add_argument("--num-gpus", type=int, default=1, help="visible GPUs on this node")
     parser.add_argument("--cpu-threads", type=int, default=1)
     parser.add_argument("--seed", type=int, default=1701, help="simulation seed")
     parser.add_argument("--graph-steps", type=int, default=16, help="CUDA graph chunk, 0 disables")
@@ -39,7 +42,7 @@ def parse_args(mode, argv):
                         default=G_GRID if sweep_g else .01)
     parser.add_argument("--ell", "--l", type=float, nargs="+" if mode == "kneep_l" else None,
                         default=[4., 8., 16.] if mode == "kneep_l" else 8.)
-    parser.add_argument("--D", type=float, nargs="+" if steady else None, default=[.05, .1] if steady else .1)
+    parser.add_argument("--D", type=float, nargs="+" if steady else None, default=[0.01, 0.02, 0.05, 0.1, 0.2] if steady else .1)
     for key in ("dx", "dt", "a", "b", "kappa", "lam", "mobility"):
         parser.add_argument("--" + key, type=float, default=getattr(Physics, key))
     # Presets are defaults only. Explicit command-line values always win.
@@ -55,16 +58,16 @@ def parse_args(mode, argv):
         parser.add_argument("--diagnostic-every", type=int, default=4 if quick else 1000)
         parser.add_argument("--cluster-threshold", type=float, default=0.)
     else:
-        parser.add_argument("--train-members", type=int, default=2 if quick else 8)
-        parser.add_argument("--validation-members", type=int, default=1 if quick else 2)
+        parser.add_argument("--train-members", type=int, default=2 if quick else 100)
+        parser.add_argument("--validation-members", type=int, default=1 if quick else 23)
         parser.add_argument("--test-members", type=int, default=2 if quick else 5)
         parser.add_argument("--sample-every", type=int, default=1, help="solver steps per observed transition")
-        parser.add_argument("--iterations", type=int, default=4 if quick else 2000)
-        parser.add_argument("--batch-size", type=int, default=4 if quick else 32)
+        parser.add_argument("--iterations", type=int, default=4 if quick else 30000)
+        parser.add_argument("--batch-size", type=int, default=4 if quick else 2048)
         parser.add_argument("--validate-every", type=int, default=2 if quick else 100)
-        parser.add_argument("--max-distance", type=int, default=2 if quick else 6)
-        parser.add_argument("--width", type=int, default=4 if quick else 32)
-        parser.add_argument("--depth", type=int, default=1 if quick else 2)
+        parser.add_argument("--max-distance", type=int, default=2 if quick else 5)
+        parser.add_argument("--width", type=int, default=4 if quick else 64)
+        parser.add_argument("--depth", type=int, default=1 if quick else 3)
         parser.add_argument("--fit-seed", type=int, default=17)
     if mode == "kneep_g":
         parser.add_argument("--steady-dir", type=Path, help="completed lorentzian_steady_g output")
@@ -104,6 +107,53 @@ def conditions(args):
     return [Physics(**base, radius=radius, D=D, ell=ell, g=g) for D, ell, g in product(*axes)]
 
 
+
+def _steady_batch(job, device):
+    p, args, members, shard = job
+    _, data = simulate(p, args, device, members, args.seed + 3 + shard,
+                       diagnostics=True)
+    return data
+
+
+def _make_split(job, device):
+    p, args, split, members, folder = job
+    frames, measurements = simulate(p, args, device, members, args.seed + split,
+                                    video=True, measure_ep=(split == 2))
+    path = folder / f"split_{split}.pt"
+    torch.save(frames, path)
+    return path, measurements["reference_epr"]
+
+
+def _case(job, device):
+    i, p, args, mode, folder, batch_devices = job
+    destination = folder / f"case_{i:03d}"
+    print(f"[{device}] g={p.g:g}, ell={p.ell:g}, D={p.D:g}", flush=True)
+    if destination.is_dir():
+        return
+    with TemporaryDirectory(dir=folder) as temporary:
+        pending = Path(temporary) / "case"
+        pending.mkdir()
+        if mode == "steady_g":
+            sizes = member_batches(args.members, len(batch_devices))
+            jobs = [(p, args, size, shard) for shard, size in enumerate(sizes)]
+            parts = dispatch(_steady_batch, jobs, batch_devices, args.cpu_threads)
+            data = dict(time=parts[0]["time"])
+            for key, axis in (("reference_epr", 0), ("cluster_area", 1), ("spatial_variance", 1)):
+                data[key] = np.concatenate([part[key] for part in parts], axis=axis)
+            np.savez(pending / "observables.npz", **data)
+        elif len(batch_devices) > 1:
+            counts = (args.train_members, args.validation_members, args.test_members)
+            jobs = [(p, args, split, n, Path(temporary)) for split, n in enumerate(counts)]
+            parts = dispatch(_make_split, jobs, batch_devices, args.cpu_threads)
+            videos = [torch.load(path, mmap=True, weights_only=True) for path, _ in parts]
+            ids = [torch.device(d).index for d in batch_devices if torch.device(d).type == "cuda"]
+            fit_condition(pending, p, args, device, videos=videos, reference=parts[-1][1], device_ids=ids)
+            del videos
+        else:
+            fit_condition(pending, p, args, device)
+        pending.rename(destination)
+
+
 def main(mode, argv=None):
     args = parse_args(mode, argv)
     folder = (args.output or default_folder(mode, args.quick)).resolve()
@@ -120,15 +170,18 @@ def main(mode, argv=None):
         if steady_dir is not None:
             steady_reference(steady_dir, params, args.burn_steps)
         device = _device(args.device)
+        devices = devices_for(device, args.num_gpus)
         if device.type == "cuda":
             torch.cuda.set_device(device)
         torch.set_num_threads(args.cpu_threads)
         args.lramb_root, _ = _lramb_module(args.lramb_root)
-        ignored = {"output", "plot_only", "lramb_root", "device", "steady_dir", "quick"}
+        ignored = {"output", "plot_only", "lramb_root", "device", "steady_dir", "quick", "num_gpus"}
         info = dict(mode=mode, conditions=params,
                     settings={k: v for k, v in vars(args).items() if k not in ignored},
                     device=str(device), lramb_root=str(args.lramb_root),
                     steady_dir=str(steady_dir) if steady_dir else None)
+        if len(devices) > 1:
+            info["devices"] = devices
         folder.mkdir(parents=True, exist_ok=True)
         manifest = folder / "run.json"
         if manifest.exists():
@@ -136,20 +189,11 @@ def main(mode, argv=None):
                 raise ValueError(f"Output configuration differs. Choose a new --output: {folder}")
         else:
             _atomic_json(info, manifest)
-        for i, p in enumerate(cases):
-            destination = folder / f"case_{i:03d}"
-            print(f"[{i+1}/{len(cases)}] g={p.g:g}, ell={p.ell:g}, D={p.D:g}", flush=True)
-            if destination.is_dir():
-                continue
-            with TemporaryDirectory(dir=folder) as temporary:
-                pending = Path(temporary) / "case"
-                pending.mkdir()
-                if mode == "steady_g":
-                    import numpy as np
-                    _, data = simulate(p, args, device, args.members, args.seed + 3, diagnostics=True)
-                    np.savez(pending / "observables.npz", **data)
-                else:
-                    fit_condition(pending, p, args, device)
-                pending.rename(destination)
+        if len(cases) == 1:
+            _case((0, cases[0], args, mode, folder, devices), device)
+        else:
+            jobs = [(i, p, args, mode, folder, [devices[i % len(devices)]])
+                    for i, p in enumerate(cases)]
+            dispatch(_case, jobs, devices, args.cpu_threads)
     render(folder, mode, steady_dir)
     print(f"Results: {folder}", flush=True)

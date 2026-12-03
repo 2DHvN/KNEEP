@@ -199,6 +199,7 @@ def train_model(
     normalization: tuple[torch.Tensor, torch.Tensor] | None = None,
     resume_state: dict | None = None,
     checkpoint_callback=None,
+    device_ids: list[int] | None = None,
 ) -> TrainingResult:
     """Fit on a dense movie or memory-mapped independent trajectory shards.
 
@@ -243,6 +244,8 @@ def train_model(
         ep_component_indices=ep_component_indices,
         activation=activation,
     ).to(target)
+    forward_model = (torch.nn.DataParallel(model, device_ids=device_ids)
+                     if device_ids and len(device_ids) > 1 else model)
     optimizer = torch.optim.AdamW(
         model.parameters(), lr=config.learning_rate, weight_decay=config.weight_decay
     )
@@ -376,7 +379,7 @@ def train_model(
                 device=target, dtype=torch.float32
             )
             pair = (pair - mean) / std
-            ep = model(pair).sum(dim=1)
+            ep = forward_model(pair).sum(dim=1)
             loss = _alpha_terms(ep, config.alpha).sum() / config.train_batch_size
             loss.backward()
             loss_value += loss.detach()
@@ -386,7 +389,7 @@ def train_model(
         if (iteration == 1 or iteration % config.validate_every == 0
                 or iteration == config.iterations):
             validation_loss = _validation_loss(
-                model,
+                forward_model,
                 validation_video,
                 mean,
                 std,

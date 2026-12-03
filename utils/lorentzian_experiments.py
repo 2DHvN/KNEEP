@@ -68,19 +68,21 @@ def simulate(p, args, device, members, seed, *, diagnostics=False, video=False, 
                         spatial_variance=np.asarray(variance), cluster_area=np.asarray(areas))
 
 
-def fit_condition(folder, p, args, device):
-    videos = []
-    for split, members in enumerate((args.train_members, args.validation_members, args.test_members)):
-        frames, measurements = simulate(p, args, device, members, args.seed + split,
-                                        video=True, measure_ep=(split == 2))
-        videos.append(frames)
+def fit_condition(folder, p, args, device, *, videos=None, reference=None, device_ids=None):
+    if videos is None:
+        videos = []
+        for split, members in enumerate((args.train_members, args.validation_members, args.test_members)):
+            frames, measurements = simulate(p, args, device, members, args.seed + split,
+                                            video=True, measure_ep=(split == 2))
+            videos.append(frames)
+        reference = measurements["reference_epr"]
     train, validation, test = videos
     config = TrainingConfig(iterations=args.iterations, validate_every=min(args.iterations, args.validate_every),
                             train_batch_size=args.batch_size, validation_batch_size=args.batch_size,
                             prediction_batch_size=args.batch_size)
     result = train_model(train, validation, config, model_seed=args.fit_seed, device=device,
                          n_components=1, max_distance=args.max_distance, hidden_channels=args.width,
-                         hidden_layers=args.depth)
+                         hidden_layers=args.depth, device_ids=device_ids)
     if not math.isfinite(result.best_validation_loss):
         raise FloatingPointError("Nonfinite validation loss")
     scores = predict_epr_branch_increments(result, test, config.prediction_batch_size, device)
@@ -95,5 +97,5 @@ def fit_condition(folder, p, args, device):
                                hidden_channels=args.width, hidden_layers=args.depth)),
                folder / "best.pt")
     np.savez(folder / "observables.npz", shell_epr=shells,
-             reference_epr=measurements["reference_epr"], iterations=result.history_iterations,
+             reference_epr=reference, iterations=result.history_iterations,
              train_loss=result.train_losses, validation_loss=result.validation_losses)
