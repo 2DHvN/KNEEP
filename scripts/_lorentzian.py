@@ -30,7 +30,7 @@ def parse_args(mode, argv):
         "kneep_l": "Compare ensemble mean KNEEP shell spectra across screening lengths.",
     }[mode], formatter_class=argparse.ArgumentDefaultsHelpFormatter)
     parser.add_argument("--quick", action="store_true", help="small CPU/GPU smoke configuration")
-    parser.add_argument("--plot-only", action="store_true", help="redraw complete saved results")
+    parser.add_argument("--plot-only", "--plot", action="store_true", help="redraw complete saved results")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--lramb-root", type=Path, help="defaults to sibling LRAMB repository")
     parser.add_argument("--device", default="auto")

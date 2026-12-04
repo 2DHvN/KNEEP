@@ -37,7 +37,7 @@ def parse_args():
     parser.add_argument("--num-gpus", type=int, default=1, help="split the ensemble across visible GPUs")
     parser.add_argument("--cpu-threads", type=int, default=1)
     parser.add_argument("--lramb-root", type=Path)
-    parser.add_argument("--plot-only", action="store_true")
+    parser.add_argument("--plot-only", "--plot", action="store_true")
     parser.add_argument("--output", type=Path, default=Path(__file__).resolve().parents[1] /
                         "results" / "lorentzian_sigma_distance")
     return parser.parse_args()

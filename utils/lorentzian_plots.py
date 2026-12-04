@@ -60,8 +60,17 @@ def table(folder, name, header, rows):
 def plot_steady(folder, info, rows):
     fig, ax = plt.subplots()
     noises = sorted({p["D"] for p, _ in rows})
-    diag, axes = plt.subplots(len(noises), 2, squeeze=False, sharex=True,
-                             figsize=(10, 3.4 * len(noises)))
+    gs = sorted({p["g"] for p, _ in rows})
+    if gs[0] < 0 < gs[-1]:
+        norm = matplotlib.colors.TwoSlopeNorm(vcenter=0., vmin=gs[0], vmax=gs[-1])
+        cmap = plt.get_cmap("coolwarm")
+    else:
+        norm = matplotlib.colors.Normalize(gs[0] if len(gs)>1 else gs[0]-.5,
+                                           gs[-1] if len(gs)>1 else gs[0]+.5)
+        cmap = plt.get_cmap("viridis")
+    diag, axes = plt.subplots(len(noises), 2, squeeze=False, sharex=True, sharey="col",
+                             figsize=(10, 2.5 * len(noises) + 1.2), layout="constrained")
+    diag.suptitle("Steady-state diagnostics   |   dashed vertical line: end of burn-in")
     summary = []
     for row, D in enumerate(noises):
         subset = sorted(((p, d) for p, d in rows if p["D"] == D), key=lambda item: item[0]["g"])
@@ -72,18 +81,34 @@ def plot_steady(folder, info, rows):
             for panel, key in zip(axes[row], ("cluster_area", "spatial_variance")):
                 samples = d[key]
                 mean = samples.mean(axis=1)
-                line, = panel.plot(d["time"], mean, label=f'g={p["g"]:g}')
+                line, = panel.plot(d["time"], mean, color=cmap(norm(p["g"])), lw=1.2)
                 if samples.shape[1] > 1:
                     spread = sem(samples.T)
                     panel.fill_between(d["time"], mean - spread, mean + spread, color=line.get_color(), alpha=.14)
         for panel, ylabel in zip(axes[row], ("Mean cluster area", "Spatial variance of density")):
             panel.axvline(info["settings"]["burn_steps"] * p["dt"], ls="--", color="0.45", label="burn-in ends")
-            panel.set(xlabel="Time", ylabel=ylabel, title=f"D={D:g}")
-            panel.legend(fontsize=8)
+            panel.set(ylabel=ylabel, title=f"D={D:g}")
+            if row == len(noises) - 1:
+                panel.set_xlabel("Time")
+    scale = matplotlib.cm.ScalarMappable(norm=norm, cmap=cmap)
+    ticks = gs if len(gs) <= 7 else [gs[i] for i in np.linspace(0, len(gs)-1, 7).round().astype(int)]
+    diag.colorbar(scale, ax=axes.ravel().tolist(), location="bottom", ticks=ticks,
+                  label="Coupling g", shrink=.75, aspect=50, pad=.03)
+    versus_D, d_axis = plt.subplots(figsize=(7, 4.5), layout="constrained")
+    for g in gs:
+        series = sorted((D, mean, err) for D, _, coupling, mean, err in summary if coupling == g)
+        x, y, errors = np.array(series).T
+        d_axis.errorbar(x, y, yerr=errors if np.isfinite(errors).any() else None,
+                        fmt="o-", ms=3.5, lw=1.3, capsize=2, color=cmap(norm(g)))
+    d_axis.set(xlabel="Noise strength D", ylabel="Stationary active EPR (EP / time)")
+    versus_D.colorbar(scale, ax=d_axis, ticks=ticks, label="Coupling g")
+    versus_D.savefig(folder / "epr_vs_D.png", dpi=160)
+    plt.close(versus_D)
     ax.set(xlabel="g", ylabel="Stationary active EPR (EP / time)")
     ax.legend()
     save(fig, folder, "epr_vs_g")
-    save(diag, folder, "steady_diagnostics")
+    diag.savefig(folder / "steady_diagnostics.png", dpi=160)
+    plt.close(diag)
     table(folder, "epr_vs_g", ["D", "ell", "g", "reference_epr", "trajectory_sem"], summary)
 
 
