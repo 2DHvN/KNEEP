@@ -28,6 +28,8 @@ def parse_args(argv=None):
     p.add_argument('--trajectories', type=int, default=5)
     p.add_argument('--burn-time', type=float, default=20000.)
     p.add_argument('--production-time', type=float, default=1000.)
+    p.add_argument('--average-steps', nargs='+', type=int,
+                   help='production-prefix lengths in solver steps; rounded UP to lcm(strides), final length always included')
     p.add_argument('--dt', type=float, default=.01)
     p.add_argument('--n', type=int, default=64)
     for key, value in dict(dx=1., a=-.25, b=.25, kappa=1., lam=1., zeta=0.,
@@ -75,6 +77,25 @@ class EndpointEP:
                 old.copy_(phi)
 
 
+def averaging_steps(used, strides, requested=None):
+    unit = math.lcm(*strides)
+    if requested is None:
+        return np.unique(np.rint(np.geomspace(1, used//unit, min(40, used//unit))).astype(np.int64))*unit
+    if not requested or any(s < 1 or s > used for s in requested):
+        raise ValueError('--average-steps must lie between 1 and the used production steps')
+    return np.array(sorted({used, *((s+unit-1)//unit*unit for s in requested)}), dtype=np.int64)
+
+
+def prefix_statistics(ep, steps, dt):
+    """ep shape: prefix, stride, g, independent trajectory."""
+    rates = ep/(np.asarray(steps)*dt)[:, None, None, None]
+    mean = rates.mean(-1)
+    sem = rates.std(-1, ddof=1)/np.sqrt(rates.shape[-1]) if rates.shape[-1] > 1 else np.full_like(mean, np.nan)
+    relative = np.full_like(mean, np.nan)
+    np.divide(sem, np.abs(mean), out=relative, where=np.abs(mean)>1e-12)
+    return rates, mean, sem, relative
+
+
 @torch.inference_mode()
 def simulate(args):
     if not math.isfinite(args.dt) or args.dt <= 0:
@@ -82,6 +103,7 @@ def simulate(args):
     burn = step_count(args.burn_time, args.dt)
     requested = step_count(args.production_time, args.dt)
     strides, used = common_window(requested, args.sampling_intervals)
+    prefixes = averaging_steps(used, strides, args.average_steps)
     if min(args.trajectories, args.cpu_threads, args.diagnostic_every) < 1 or args.graph_steps < 0 or args.seed < 0:
         raise ValueError('Invalid trajectory/thread/diagnostic/graph/seed setting')
     if not np.isfinite(args.g).all() or len(set(args.g)) != len(args.g):
@@ -113,6 +135,8 @@ def simulate(args):
         used_production_steps=used, discarded_tail_steps=requested-used, duration=used*args.dt,
         ep_definition='-dx^2/D * sum(mu_active_eff((phi_start+phi_end)/2)*(phi_end-phi_start))',
         comparison='same trajectories, same common time window; k=1 is a discrete-dt reference, not exact truth',
+        average_steps_resolved=prefixes.tolist(),
+        averaging_uncertainty='SEM across independent trajectory prefix means; nested prefixes are correlated; not error versus truth',
         complete=False)
     args.output.mkdir(parents=True, exist_ok=True)
     config_path = args.output/'config.json'
@@ -143,10 +167,15 @@ def simulate(args):
             print(f'burn {done:,}/{burn:,}', flush=True); report = time.perf_counter()+30
     # Streaming production needs only one retained endpoint per stride.
     accumulator = EndpointEP(stepper, phi, strides)
+    prefix_ep = []
+    prefix_index = 0
     for done in range(1, used+1):
         normal = torch.randn((len(phi), 2, args.n, args.n), dtype=phi.dtype, device=device, generator=rng)
         phi = stepper(phi, normal)
         accumulator.observe(done, phi)
+        if done == prefixes[prefix_index]:
+            prefix_ep.append(accumulator.total.cpu().numpy().copy())
+            prefix_index += 1
         if done % args.diagnostic_every == 0 or done == used:
             diagnostic(burn+done)
         if time.perf_counter() >= report:
@@ -157,6 +186,8 @@ def simulate(args):
         raise FloatingPointError('Nonfinite entropy accumulation')
     np.savez(args.output/'sampling_epr.npz', strides=strides, sampling_dt=np.array(strides)*args.dt,
         total_ep=total, epr=total/(used*args.dt), time=times, field_variance=np.stack(variances),
+        average_steps=prefixes,
+        prefix_total_ep=np.stack(prefix_ep).reshape(len(prefixes), len(strides), len(args.g), args.trajectories),
         mass_error=mass_error, final_fields=phi.cpu().numpy())
     config.update(complete=True, elapsed_seconds=time.perf_counter()-started)
     config_path.write_text(json.dumps(config, indent=2), encoding='utf-8')
@@ -203,7 +234,57 @@ def render(folder):
                 for i, stride in enumerate(strides):
                     writer.writerow([g, stride, delta[i], cfg['duration'], cfg['used_production_steps']//stride,
                         total[i, gi].mean(), means[i, gi], sem[i, gi], difference[i, gi].mean(), diff_sem[i, gi], ratio[i, gi]])
+        if 'prefix_total_ep' in data:
+            render_averaging(folder, cfg, data)
+        else:
+            print('Averaging-length plots unavailable: this old file contains only final EP totals. Run a new simulation to record prefixes.', flush=True)
     print(f'Results: {folder}', flush=True)
+
+
+def render_averaging(folder, cfg, data):
+    import matplotlib.pyplot as plt
+    steps = data['average_steps']
+    duration = steps*cfg['dt']
+    rates, means, sem, relative = prefix_statistics(data['prefix_total_ep'], steps, cfg['dt'])
+    rows = []
+    for gi, g in enumerate(cfg['g']):
+        destination = folder/f'g_{g:g}'
+        destination.mkdir(exist_ok=True)
+        plots = [('running_epr', means, 'Prefix time-averaged EPR', True),
+                 ('epr_sem_vs_duration', sem, 'SEM of ensemble mean EPR', False),
+                 ('epr_relative_sem_vs_duration', relative, 'SEM / |ensemble mean EPR|', False),
+                 ('epr_drift_vs_duration', means-means[-1:], 'Prefix mean minus full-window mean (not true error)', False)]
+        for name, values, ylabel, errorbars in plots:
+            fig, ax = plt.subplots(figsize=(8, 4.8))
+            for si, stride in enumerate(data['strides']):
+                line, = ax.plot(duration, values[:, si, gi], 'o-', ms=3, label=f'k={stride}')
+                if errorbars and rates.shape[-1]>1:
+                    ax.fill_between(duration, means[:, si, gi]-sem[:, si, gi],
+                                    means[:, si, gi]+sem[:, si, gi], color=line.get_color(), alpha=.15)
+            ax.set_xscale('log')
+            ax.set(xlabel='Averaging duration T after burn-in', ylabel=ylabel, title=f'g={g:g}')
+            top = ax.secondary_xaxis('top', functions=(lambda t:t/cfg['dt'], lambda n:n*cfg['dt']))
+            top.set_xlabel('Production solver steps')
+            ax.legend(ncol=2)
+            if rates.shape[-1] == 1:
+                ax.text(.02, .02, 'One trajectory: SEM unavailable', transform=ax.transAxes)
+            fig.tight_layout(); fig.savefig(destination/(name+'.png'), dpi=170); plt.close(fig)
+        # Individual baseline paths reveal replica-to-replica scatter directly.
+        fig, ax = plt.subplots(figsize=(8, 4.8))
+        ax.plot(duration, rates[:, 0, gi], alpha=.5)
+        ax.plot(duration, means[:, 0, gi], 'k-', lw=2, label='Ensemble mean')
+        ax.set(xscale='log', xlabel='Averaging duration T after burn-in', ylabel='EPR, k=1', title=f'g={g:g}: individual trajectories')
+        ax.legend(); fig.tight_layout(); fig.savefig(destination/'running_epr_trajectories.png', dpi=170); plt.close(fig)
+        for ti, step in enumerate(steps):
+            for si, stride in enumerate(data['strides']):
+                rows.append([g, stride, step, duration[ti], step//stride,
+                    means[ti, si, gi], sem[ti, si, gi], relative[ti, si, gi],
+                    means[ti, si, gi]-means[-1, si, gi]])
+    with (folder/'averaging_summary.csv').open('w', newline='', encoding='utf-8') as stream:
+        writer = csv.writer(stream)
+        writer.writerow(['g','stride','production_steps','averaging_time','sample_intervals',
+                         'mean_epr','trajectory_sem','relative_sem','difference_from_full_window'])
+        writer.writerows(rows)
 
 
 if __name__ == '__main__':

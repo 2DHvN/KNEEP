@@ -475,6 +475,25 @@ saved data without simulation. This diagnoses observation-interval dependence
 at fixed simulation dt; it does not establish integrator convergence or prove
 stationarity. Baseline k=1 remains a finite-dt reference, not exact truth.
 
+The same run also records cumulative EP at up to 40 logarithmically spaced
+production lengths. Set `--average-steps 1024 2048 4096 8192 16384 32768 65536`
+to choose these lengths explicitly (solver steps after burn-in). Lengths round
+up to a multiple of the sampling strides' LCM; the final used length is always
+included. Each prefix uses the same trajectory starting immediately after burn-in.
+
+Each `g_VALUE/` directory contains `running_epr.png` (prefix mean +/- SEM,
+with all sampling strides), `running_epr_trajectories.png` (individual k=1
+trajectories), `epr_sem_vs_duration.png`, `epr_relative_sem_vs_duration.png`,
+and `epr_drift_vs_duration.png` (difference from the full-window mean).
+`averaging_summary.csv` records these quantities and interval counts.
+SEM is computed across independent trajectory means, not correlated time
+samples; at least two trajectories are required. These plots assess statistical
+precision and stability, not error against a known true EPR. Nested prefixes
+are correlated, and the final drift is zero by construction. A longer averaging
+window need not reduce the observed SEM monotonically or remove finite-dt bias.
+Older NPZ files containing only final totals cannot reconstruct these plots:
+run a new simulation in a new output directory to save prefix totals.
+
 ## Lorentzian active kernel
 
 The screened mediator solves `(-laplacian + ell^-2) psi = phi - mean(phi)` on

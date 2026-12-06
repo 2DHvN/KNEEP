@@ -4,6 +4,7 @@ from dataclasses import asdict
 from pathlib import Path
 import subprocess
 import sys
+import time
 from tempfile import TemporaryDirectory
 
 import matplotlib
@@ -60,6 +61,8 @@ def main():
     out = args.output or ROOT/"results"/"lorentzian_video"/f"g{p.g}_ell{p.ell}_D{p.D}_seed{args.seed}.mp4"
     if out.suffix.lower() != ".mp4" or out.exists():
         parser.error(f"Choose an unused .mp4 output path: {out}")
+    total_frames = 1 + (args.steps + args.frame_every - 1) // args.frame_every
+    print(f"Preparing {out.resolve()} ({args.steps:,} steps, {total_frames:,} frames)", flush=True)
     matplotlib.rcParams["animation.ffmpeg_path"] = encoder()
     target = _device(args.device)
     torch.set_num_threads(args.cpu_threads)
@@ -80,6 +83,8 @@ def main():
     with TemporaryDirectory(dir=out.parent) as tmp:
         movie = Path(tmp)/"density.mp4"
         with writer.saving(fig, str(movie), dpi=100):
+            frames = 0
+            report_at = time.monotonic() + 30
             for step in range(args.steps + 1):
                 if step:
                     runner.run()
@@ -89,6 +94,13 @@ def main():
                     im.set_data(runner.phi[0].cpu().numpy())
                     ax.set_title(f"g={p.g:g}     ell={p.ell:g}     D={p.D:g}     t={step*p.dt:g}")
                     writer.grab_frame()
+                    frames += 1
+                now = time.monotonic()
+                if step in (0, args.steps) or now >= report_at:
+                    print(f"Step {step:,}/{args.steps:,} ({100*step/args.steps:.1f}%) | "
+                          f"frames {frames:,}/{total_frames:,}", flush=True)
+                    report_at = now + 30
+            print("Finalizing MP4...", flush=True)
         movie.rename(out)
     plt.close(fig)
     print(out.resolve(), flush=True)

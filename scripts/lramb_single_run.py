@@ -153,8 +153,8 @@ def run(args):
                                    TRAIN["iterations"], TRAIN["record_every"],
                                    TRAIN["evaluation_batch"]) < 1:
         raise ValueError("Counts and intervals must be positive.")
-    if TRAIN["scheduler"] not in ("none", "plateau"):
-        raise ValueError("scheduler must be none or plateau")
+    if TRAIN["scheduler"] not in ("none", "plateau", "cosine"):
+        raise ValueError("scheduler must be none, plateau or cosine")
     if not -1 < TRAIN["alpha"] <= 0:
         raise ValueError("This demo uses -1 < alpha <= 0.")
     if not 0 <= LIVE_SMOOTHING < 1:
@@ -748,6 +748,9 @@ def run(args):
     optimizer = torch.optim.AdamW(model.parameters(), lr=TRAIN["lr"],
                                  weight_decay=TRAIN["weight_decay"])
     scheduler = None
+    if TRAIN["scheduler"] == "cosine":
+        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+            optimizer, T_max=TRAIN["iterations"], eta_min=TRAIN["min_lr"])
     if TRAIN["scheduler"] == "plateau":
         scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
             optimizer, mode="min", factor=TRAIN["plateau_factor"],
@@ -901,6 +904,9 @@ def run(args):
             torch.nn.utils.clip_grad_norm_(model.parameters(), TRAIN["clip_norm"],
                                            error_if_nonfinite=True)
             optimizer.step()
+            if TRAIN["scheduler"] == "cosine" and scheduler.last_epoch < scheduler.T_max:
+                # Advance per full-batch update; hold the floor beyond a restored horizon.
+                scheduler.step()
 
             if iteration == 1 or iteration % TRAIN["record_every"] == 0 or iteration == TRAIN["iterations"]:
                 val_loss = validation_loss()
@@ -910,7 +916,7 @@ def run(args):
                 history["train"].append(float(train_loss.cpu()))
                 history["validation"].append(val_loss)
                 history["lr"].append(lr_used)
-                if scheduler is not None:
+                if TRAIN["scheduler"] == "plateau":
                     scheduler.step(val_loss)
                 if val_loss < best_loss:
                     best_loss, best_iteration = val_loss, iteration
