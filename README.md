@@ -515,7 +515,7 @@ python scripts/lorentzian_kneep_l.py --quick --g .01 --ell 4 8 16
 ```
 
 Omit `--quick` for the 64 × 64 configuration with 2,000,000 burn-in steps.
-The default learned branches then span R = 0 through 6. The simulation seed
+The default learned branches then span R = 0 through 5. The simulation seed
 is shared across sweep conditions for paired comparisons. Training,
 validation, held-out evaluation and the steady reference use separate noise
 streams. Each KNEEP condition gets its own fit. Use `--help` to change the
@@ -537,6 +537,36 @@ simulation duration, sampling stride, network size or training budget.
   Chebyshev shell R (in lattice cells), one curve per screening length.
   Spectra and recovery curves are also saved as CSV. Error bars and bands
   summarize variation across independent trajectories (one SEM at fixed fit).
+
+Lorentzian training defaults match the supplied successful single-run settings:
+100/25/3 train/validation/test trajectories, 10,000/10,000/100,000 production
+steps, dt=0.01, D=0.01, lam=1, tanh radius=16 on n=64, and simulation/fit seed=3.
+All 128 trajectories burn together for 2,000,000 steps on the primary device,
+then use independent split production streams. Multi-GPU single-condition
+training still uses DataParallel; g sweeps dispatch one condition per GPU.
+The kernel remains Lorentzian, so datasets are regenerated for that dynamics.
+
+Training uses width=64, depth=3, ELU, max-distance=5, 30,000 updates,
+logical batch=2048, AdamW lr=0.01, weight decay=0, alpha=-0.5, clip norm=1,
+validation every 100 updates, and cosine decay to 1e-5 without warmup.
+`--microbatch 64` accumulates gradients before one logical-batch update;
+`--evaluation-batch 64` bounds validation and prediction chunks. These are
+conservative defaults for a 22GB GPU, not a measured peak-memory guarantee.
+Dense CPU videos occupy about 23.7 GiB per condition, plus working memory.
+Use `--train-steps`, `--validation-steps`, and `--test-steps` to change split
+lengths; `--production-steps` supplies train/validation defaults only.
+
+Single-run defaults are ell=4, g=-0.1. Both g-sweep commands default to ell=4
+and g=[-0.1,-0.08,-0.06,-0.04,-0.02,0]. For a matching reference and fit:
+
+```shell
+python scripts/lorentzian_kneep_single.py --output results/lorentzian_single_matched
+python scripts/lorentzian_steady_g.py --D .01 --output results/lorentzian_reference_matched
+python scripts/lorentzian_kneep_g.py --steady-dir results/lorentzian_reference_matched --output results/lorentzian_g_matched
+```
+
+Choose new output directories when changing settings; old result manifests
+are intentionally not overwritten.
 
 Each script writes under `results/lorentzian_<experiment>` with a separate
 `_quick` directory for smoke runs. `--output PATH` selects a different folder.

@@ -13,11 +13,12 @@ from utils.training import TrainingConfig, predict_epr_branch_increments, train_
 
 
 @torch.inference_mode()
-def simulate(p, args, device, members, seed, *, diagnostics=False, video=False, measure_ep=True):
+def simulate(p, args, device, members, seed, *, diagnostics=False, video=False, measure_ep=True, initial_field=None, burn_only=False):
     stepper = LorentzianStepper(p, device, args.lramb_root)
     # tanh_droplet expects the optional mean-shift argument used by the older CLI.
     initial = tanh_droplet(Namespace(**asdict(p), mean=None))
-    phi = torch.as_tensor(initial, device=device).repeat(members, 1, 1)
+    phi = (torch.as_tensor(initial, device=device).repeat(members, 1, 1)
+           if initial_field is None else initial_field.to(device).clone())
     rng = torch.Generator(device=device).manual_seed(seed)
     times, variance, areas = [], [], []
     frames = None
@@ -34,6 +35,8 @@ def simulate(p, args, device, members, seed, *, diagnostics=False, video=False, 
     if diagnostics:
         observe(0, phi)
     for production, steps in ((False, args.burn_steps), (True, args.production_steps)):
+        if production and burn_only:
+            return phi.clone()
         if production and video:
             frames[:, 0, 0].copy_(phi)
         if steps == 0:
@@ -71,15 +74,25 @@ def simulate(p, args, device, members, seed, *, diagnostics=False, video=False, 
 def fit_condition(folder, p, args, device, *, videos=None, reference=None, device_ids=None):
     if videos is None:
         videos = []
-        for split, members in enumerate((args.train_members, args.validation_members, args.test_members)):
-            frames, measurements = simulate(p, args, device, members, args.seed + split,
-                                            video=True, measure_ep=(split == 2))
+        counts = (args.train_members, args.validation_members, args.test_members)
+        burned = simulate(p, args, device, sum(counts), args.seed, burn_only=True)
+        offset = 0
+        for split, (members, steps) in enumerate(zip(counts, (args.train_steps, args.validation_steps, args.test_steps))):
+            split_args = Namespace(**{**vars(args), "burn_steps": 0, "production_steps": steps})
+            frames, measurements = simulate(p, split_args, device, members, args.seed + split + 1,
+                                            video=True, measure_ep=(split == 2),
+                                            initial_field=burned[offset:offset + members])
             videos.append(frames)
+            offset += members
+        del burned
         reference = measurements["reference_epr"]
     train, validation, test = videos
     config = TrainingConfig(iterations=args.iterations, validate_every=min(args.iterations, args.validate_every),
-                            train_batch_size=args.batch_size, validation_batch_size=args.batch_size,
-                            prediction_batch_size=args.batch_size)
+                            train_batch_size=args.batch_size, train_micro_batch_size=args.microbatch,
+                            validation_batch_size=args.evaluation_batch,
+                            prediction_batch_size=args.evaluation_batch,
+                            learning_rate=args.lr, lr_min=args.min_lr, lr_scheduler=args.scheduler,
+                            weight_decay=args.weight_decay, alpha=args.alpha, gradient_clip=args.clip_norm)
     result = train_model(train, validation, config, model_seed=args.fit_seed, device=device,
                          n_components=1, max_distance=args.max_distance, hidden_channels=args.width,
                          hidden_layers=args.depth, device_ids=device_ids)

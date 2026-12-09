@@ -17,7 +17,7 @@ from utils.lorentzian_parallel import devices_for, dispatch, member_batches
 from utils.lorentzian_plots import render, steady_reference
 
 ROOT = Path(__file__).resolve().parents[1]
-G_GRID = [-0.5, -0.4, -0.3, -0.2, -0.1, 0, 0.1, 0.2, 0.3, 0.4, 0.5]
+G_GRID = [-0.1, -0.08, -0.06, -0.04, -0.02, 0.]
 
 
 def parse_args(mode, argv):
@@ -36,15 +36,15 @@ def parse_args(mode, argv):
     parser.add_argument("--device", default="auto")
     parser.add_argument("--num-gpus", type=int, default=1, help="visible GPUs on this node")
     parser.add_argument("--cpu-threads", type=int, default=1)
-    parser.add_argument("--seed", type=int, default=1701, help="simulation seed")
+    parser.add_argument("--seed", type=int, default=3, help="simulation seed")
     parser.add_argument("--graph-steps", type=int, default=16, help="CUDA graph chunk, 0 disables")
     parser.add_argument("--g", type=float, nargs="+" if sweep_g else None,
-                        default=G_GRID if sweep_g else .01)
+                        default=G_GRID if sweep_g else -.1)
     parser.add_argument("--ell", "--l", type=float, nargs="+" if mode == "kneep_l" else None,
-                        default=[4., 8., 16.] if mode == "kneep_l" else 8.)
-    parser.add_argument("--D", type=float, nargs="+" if steady else None, default=[0.01, 0.02, 0.05, 0.1, 0.2] if steady else .1)
+                        default=[4., 8., 16.] if mode == "kneep_l" else 4.)
+    parser.add_argument("--D", type=float, nargs="+" if steady else None, default=[0.01, 0.02, 0.05, 0.1, 0.2] if steady else .01)
     for key in ("dx", "dt", "a", "b", "kappa", "lam", "mobility"):
-        parser.add_argument("--" + key, type=float, default=getattr(Physics, key))
+        parser.add_argument("--" + key, type=float, default=1. if key == "lam" else getattr(Physics, key))
     # Presets are defaults only. Explicit command-line values always win.
     small = argparse.ArgumentParser(add_help=False)
     small.add_argument("--quick", action="store_true")
@@ -52,15 +52,15 @@ def parse_args(mode, argv):
     parser.add_argument("--n", type=int, default=8 if quick else 64)
     parser.add_argument("--radius", type=float, help="tanh droplet radius, defaults to n*dx/4")
     parser.add_argument("--burn-steps", type=int, default=8 if quick else 2_000_000)
-    parser.add_argument("--production-steps", type=int, default=16 if quick else (100_000 if steady else 2048))
+    parser.add_argument("--production-steps", type=int, default=16 if quick else (100_000 if steady else 10_000))
     if steady:
         parser.add_argument("--members", type=int, default=2 if quick else 5)
         parser.add_argument("--diagnostic-every", type=int, default=4 if quick else 1000)
         parser.add_argument("--cluster-threshold", type=float, default=0.)
     else:
         parser.add_argument("--train-members", type=int, default=2 if quick else 100)
-        parser.add_argument("--validation-members", type=int, default=1 if quick else 23)
-        parser.add_argument("--test-members", type=int, default=2 if quick else 5)
+        parser.add_argument("--validation-members", type=int, default=1 if quick else 25)
+        parser.add_argument("--test-members", type=int, default=2 if quick else 3)
         parser.add_argument("--sample-every", type=int, default=1, help="solver steps per observed transition")
         parser.add_argument("--iterations", type=int, default=4 if quick else 30000)
         parser.add_argument("--batch-size", type=int, default=4 if quick else 2048)
@@ -68,10 +68,27 @@ def parse_args(mode, argv):
         parser.add_argument("--max-distance", type=int, default=2 if quick else 5)
         parser.add_argument("--width", type=int, default=4 if quick else 64)
         parser.add_argument("--depth", type=int, default=1 if quick else 3)
-        parser.add_argument("--fit-seed", type=int, default=17)
+        parser.add_argument("--fit-seed", type=int, default=3)
+        parser.add_argument("--train-steps", type=int, help="overrides production-steps for training")
+        parser.add_argument("--validation-steps", type=int, help="overrides production-steps for validation")
+        parser.add_argument("--test-steps", type=int, default=16 if quick else 100_000)
+        parser.add_argument("--microbatch", type=int, default=2 if quick else 64,
+                            help="gradient accumulation chunk; logical batch-size is unchanged")
+        parser.add_argument("--evaluation-batch", type=int, default=4 if quick else 64)
+        parser.add_argument("--lr", type=float, default=.01)
+        parser.add_argument("--min-lr", type=float, default=1e-5)
+        parser.add_argument("--scheduler", choices=["none", "cosine", "plateau"], default="cosine")
+        parser.add_argument("--weight-decay", type=float, default=0.)
+        parser.add_argument("--alpha", type=float, default=-.5)
+        parser.add_argument("--clip-norm", type=float, default=1.)
     if mode == "kneep_g":
         parser.add_argument("--steady-dir", type=Path, help="completed lorentzian_steady_g output")
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if not steady:
+        for split in ("train", "validation"):
+            if getattr(args, split + "_steps") is None:
+                setattr(args, split + "_steps", args.production_steps)
+    return args
 
 
 def default_folder(mode, quick):
@@ -96,9 +113,10 @@ def conditions(args):
             raise ValueError("Invalid ensemble size, diagnostic stride or threshold")
     else:
         if min(args.train_members, args.validation_members, args.test_members, args.iterations,
-               args.validate_every, args.batch_size, args.width, args.depth, args.sample_every) < 1:
+               args.validate_every, args.batch_size, args.width, args.depth, args.sample_every,
+               args.microbatch, args.evaluation_batch, args.train_steps, args.validation_steps, args.test_steps) < 1:
             raise ValueError("Training and sampling counts must be positive")
-        if args.production_steps % args.sample_every or not 2 <= args.max_distance < args.n / 2:
+        if any(s % args.sample_every for s in (args.train_steps, args.validation_steps, args.test_steps)) or not 2 <= args.max_distance < args.n / 2:
             raise ValueError("sample-every must divide production-steps, and 2 <= max-distance < n/2")
         if not 0 <= args.fit_seed < 2**32:
             raise ValueError("Invalid fit seed")
@@ -113,15 +131,6 @@ def _steady_batch(job, device):
     _, data = simulate(p, args, device, members, args.seed + 3 + shard,
                        diagnostics=True)
     return data
-
-
-def _make_split(job, device):
-    p, args, split, members, folder = job
-    frames, measurements = simulate(p, args, device, members, args.seed + split,
-                                    video=True, measure_ep=(split == 2))
-    path = folder / f"split_{split}.pt"
-    torch.save(frames, path)
-    return path, measurements["reference_epr"]
 
 
 def _case(job, device):
@@ -141,16 +150,9 @@ def _case(job, device):
             for key, axis in (("reference_epr", 0), ("cluster_area", 1), ("spatial_variance", 1)):
                 data[key] = np.concatenate([part[key] for part in parts], axis=axis)
             np.savez(pending / "observables.npz", **data)
-        elif len(batch_devices) > 1:
-            counts = (args.train_members, args.validation_members, args.test_members)
-            jobs = [(p, args, split, n, Path(temporary)) for split, n in enumerate(counts)]
-            parts = dispatch(_make_split, jobs, batch_devices, args.cpu_threads)
-            videos = [torch.load(path, mmap=True, weights_only=True) for path, _ in parts]
-            ids = [torch.device(d).index for d in batch_devices if torch.device(d).type == "cuda"]
-            fit_condition(pending, p, args, device, videos=videos, reference=parts[-1][1], device_ids=ids)
-            del videos
         else:
-            fit_condition(pending, p, args, device)
+            ids = [torch.device(d).index for d in batch_devices if torch.device(d).type == "cuda"]
+            fit_condition(pending, p, args, device, device_ids=ids)
         pending.rename(destination)
 
 
