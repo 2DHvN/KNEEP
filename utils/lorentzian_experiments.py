@@ -2,10 +2,11 @@
 from argparse import Namespace
 from dataclasses import asdict
 import math
-import time
+import json
 
 import numpy as np
 import torch
+from tqdm.auto import tqdm
 
 from models.lorentzian import LorentzianStepper
 from scripts.lramb_g_steady import Chunk, cluster_area, tanh_droplet
@@ -13,7 +14,7 @@ from utils.training import TrainingConfig, predict_epr_branch_increments, train_
 
 
 @torch.inference_mode()
-def simulate(p, args, device, members, seed, *, diagnostics=False, video=False, measure_ep=True, initial_field=None, burn_only=False):
+def simulate(p, args, device, members, seed, *, diagnostics=False, video=False, measure_ep=True, initial_field=None, burn_only=False, label="simulation"):
     stepper = LorentzianStepper(p, device, args.lramb_root)
     # tanh_droplet expects the optional mean-shift argument used by the older CLI.
     initial = tanh_droplet(Namespace(**asdict(p), mean=None))
@@ -49,20 +50,19 @@ def simulate(p, args, device, members, seed, *, diagnostics=False, video=False, 
             chunk = math.gcd(chunk, args.sample_every)
         runner = Chunk(stepper, phi, rng, chunk, production and measure_ep,
                        device.type == "cuda" and args.graph_steps > 0)
-        next_report = time.monotonic() + 60
-        for done in range(chunk, steps + 1, chunk):
-            runner.run()
-            if diagnostics and (done % args.diagnostic_every == 0 or done == steps):
-                observe(done + (args.burn_steps if production else 0), runner.phi)
-            if production and video and done % args.sample_every == 0:
-                frames[:, done // args.sample_every, 0].copy_(runner.phi)
-            if done % 10000 == 0 or done == steps:
-                if bool(runner.bad):
-                    raise FloatingPointError(f"Unstable field at step {done}, g={p.g}, D={p.D}, ell={p.ell}")
-            if time.monotonic() >= next_report:
-                phase = "production" if production else "burn-in"
-                print(f"{phase}: {done:,}/{steps:,} steps", flush=True)
-                next_report = time.monotonic() + 60
+        phase = "production" if production else "burn-in"
+        description = f"[{device}] g={p.g:g} ell={p.ell:g} D={p.D:g} {label} {phase}"
+        with tqdm(total=steps, desc=description, unit="step", mininterval=1., dynamic_ncols=True) as bar:
+            for done in range(chunk, steps + 1, chunk):
+                runner.run()
+                if diagnostics and (done % args.diagnostic_every == 0 or done == steps):
+                    observe(done + (args.burn_steps if production else 0), runner.phi)
+                if production and video and done % args.sample_every == 0:
+                    frames[:, done // args.sample_every, 0].copy_(runner.phi)
+                if done % 10000 == 0 or done == steps:
+                    if bool(runner.bad):
+                        raise FloatingPointError(f"Unstable field at step {done}, g={p.g}, D={p.D}, ell={p.ell}")
+                bar.update(chunk)
         phi = runner.phi
     rate = runner.ep.cpu().numpy() / (args.production_steps * p.dt)
     if not np.isfinite(rate).all():
@@ -71,17 +71,18 @@ def simulate(p, args, device, members, seed, *, diagnostics=False, video=False, 
                         spatial_variance=np.asarray(variance), cluster_area=np.asarray(areas))
 
 
-def fit_condition(folder, p, args, device, *, videos=None, reference=None, device_ids=None):
+def fit_condition(folder, p, args, device, *, videos=None, reference=None, device_ids=None, live_folder=None):
     if videos is None:
         videos = []
         counts = (args.train_members, args.validation_members, args.test_members)
-        burned = simulate(p, args, device, sum(counts), args.seed, burn_only=True)
+        burned = simulate(p, args, device, sum(counts), args.seed, burn_only=True, label="joint train+validation+test")
         offset = 0
         for split, (members, steps) in enumerate(zip(counts, (args.train_steps, args.validation_steps, args.test_steps))):
             split_args = Namespace(**{**vars(args), "burn_steps": 0, "production_steps": steps})
             frames, measurements = simulate(p, split_args, device, members, args.seed + split + 1,
                                             video=True, measure_ep=(split == 2),
-                                            initial_field=burned[offset:offset + members])
+                                            initial_field=burned[offset:offset + members],
+                                            label=("train", "validation", "test")[split])
             videos.append(frames)
             offset += members
         del burned
@@ -93,9 +94,35 @@ def fit_condition(folder, p, args, device, *, videos=None, reference=None, devic
                             prediction_batch_size=args.evaluation_batch,
                             learning_rate=args.lr, lr_min=args.min_lr, lr_scheduler=args.scheduler,
                             weight_decay=args.weight_decay, alpha=args.alpha, gradient_clip=args.clip_norm)
+    live_folder = folder if live_folder is None else live_folder
+    live_folder.mkdir(parents=True, exist_ok=True)
+    print(f"Live loss plot: {live_folder / 'training_loss.png'}", flush=True)
+
+    def update_history(history):
+        # Use Agg directly: works in Slurm workers without a display server.
+        from matplotlib.figure import Figure
+        from matplotlib.backends.backend_agg import FigureCanvasAgg
+        fig = Figure(figsize=(10, 4))
+        FigureCanvasAgg(fig)
+        loss_ax, lr_ax = fig.subplots(1, 2)
+        loss_ax.plot(history['iteration'], history['train'], label='Train')
+        loss_ax.plot(history['iteration'], history['validation'], label='Validation')
+        loss_ax.set(xlabel='Optimizer update', ylabel='Loss', title=f'g={p.g:g}, ell={p.ell:g}')
+        loss_ax.legend()
+        lr_ax.plot(history['iteration'], history['lr'])
+        lr_ax.set(xlabel='Optimizer update', ylabel='Learning rate', yscale='log')
+        fig.tight_layout()
+        for target in set((folder, live_folder)):
+            temporary = target / 'training_loss.tmp.png'
+            fig.savefig(temporary, dpi=150)
+            temporary.replace(target / 'training_loss.png')
+            temporary = target / 'history.tmp.json'
+            temporary.write_text(json.dumps(history, indent=2), encoding='utf-8')
+            temporary.replace(target / 'history.json')
+
     result = train_model(train, validation, config, model_seed=args.fit_seed, device=device,
                          n_components=1, max_distance=args.max_distance, hidden_channels=args.width,
-                         hidden_layers=args.depth, device_ids=device_ids)
+                         hidden_layers=args.depth, device_ids=device_ids, history_callback=update_history)
     if not math.isfinite(result.best_validation_loss):
         raise FloatingPointError("Nonfinite validation loss")
     scores = predict_epr_branch_increments(result, test, config.prediction_batch_size, device)

@@ -199,6 +199,7 @@ def train_model(
     normalization: tuple[torch.Tensor, torch.Tensor] | None = None,
     resume_state: dict | None = None,
     checkpoint_callback=None,
+    history_callback=None,
     device_ids: list[int] | None = None,
 ) -> TrainingResult:
     """Fit on a dense movie or memory-mapped independent trajectory shards.
@@ -415,6 +416,9 @@ def train_model(
                     name: value.detach().cpu().clone()
                     for name, value in model.state_dict().items()
                 }
+            if history_callback is not None:
+                history_callback(dict(iteration=list(history_iterations), train=list(train_losses),
+                                      validation=list(validation_losses), lr=list(learning_rates)))
             if checkpoint_callback is not None or iteration == config.iterations:
                 last_state = snapshot(iteration)
                 if checkpoint_callback is not None:

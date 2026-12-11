@@ -152,7 +152,8 @@ def _case(job, device):
             np.savez(pending / "observables.npz", **data)
         else:
             ids = [torch.device(d).index for d in batch_devices if torch.device(d).type == "cuda"]
-            fit_condition(pending, p, args, device, device_ids=ids)
+            fit_condition(pending, p, args, device, device_ids=ids,
+                          live_folder=folder / "live" / f"case_{i:03d}")
         pending.rename(destination)
 
 

@@ -556,6 +556,14 @@ Dense CPU videos occupy about 23.7 GiB per condition, plus working memory.
 Use `--train-steps`, `--validation-steps`, and `--test-steps` to change split
 lengths; `--production-steps` supplies train/validation defaults only.
 
+Simulation phases display tqdm solver-step progress with condition, device,
+and split labels. During fitting, every validation event (default 100 updates)
+refreshes `live/case_XXX/training_loss.png` and `history.json` under the output
+directory. The PNG shows raw training/validation loss and learning rate;
+refresh the image viewer to see changes. Completed case directories also retain
+these files. Live files remain available if a worker fails; they are monitoring
+artifacts, not resumable checkpoints.
+
 Single-run defaults are ell=4, g=-0.1. Both g-sweep commands default to ell=4
 and g=[-0.1,-0.08,-0.06,-0.04,-0.02,0]. For a matching reference and fit:
 
