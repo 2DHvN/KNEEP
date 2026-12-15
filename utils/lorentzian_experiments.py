@@ -14,7 +14,6 @@ from utils.training import TrainingConfig, predict_epr_branch_increments, train_
 
 
 @torch.inference_mode()
-@torch.backends.cudnn.flags(enabled=False)
 def simulate(p, args, device, members, seed, *, diagnostics=False, video=False, measure_ep=True, initial_field=None, burn_only=False, label="simulation"):
     stepper = LorentzianStepper(p, device, args.lramb_root)
     # tanh_droplet expects the optional mean-shift argument used by the older CLI.

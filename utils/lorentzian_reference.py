@@ -8,7 +8,6 @@ from models.lorentzian import Physics, LorentzianStepper, SourceDistanceEP
 
 
 @torch.inference_mode()
-@torch.backends.cudnn.flags(enabled=False)
 def compute_reference(folder, device="cpu", batch_size=32, lramb_root=None):
     folder = Path(folder)
     metadata = json.loads((folder / "data.json").read_text(encoding="utf-8"))
