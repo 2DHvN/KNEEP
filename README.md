@@ -623,3 +623,76 @@ per-member area-time, occupied step counts and maximum single-step sum
 residuals. A missing region gives an undefined density. These conditional
 profiles describe receiving sites along a trajectory; the example run uses
 a finite observation window.
+
+### Retained Lorentzian learning data
+
+`lorentzian_kneep_g.py` now runs without a steady experiment. Its default
+reference is active midpoint EPR measured on its own held-out trajectories.
+Only an explicit `--steady-dir PATH` selects an external, parameter-matched
+reference for plotting; it is not required before dataset generation/training.
+`--plot-only --output PATH` uses saved test references by default, including
+for older runs whose manifest records an external reference.
+
+Each completed learning case (single, g sweep, ell sweep) retains:
+
+- `data.json`: physics, resolved options, frame spacing and array conventions.
+- `burned_fields.pt`: all members after joint burn-in (float64).
+- `train_trajectory.pt`, `validation_trajectory.pt`, `test_trajectory.pt`:
+  raw float32 fields shaped `[member, frame, channel, y, x]`, including the
+  initial production frame, sampled every `sample_every` solver steps.
+- `{split}_diagnostics.npz`: per-member spatial variance and production times.
+- `active_evaluation.npz`: test active entropy increments, summed from solver
+  midpoint measurements within each saved-frame interval, and total EPR.
+- `evaluation.npz`: predicted branch EP increments `[member, interval, branch]`,
+  per-member branch/total EPR, reference EPR and interval endpoint times.
+- `best.pt`: model, normalization and architecture for spatial predictions;
+  `last.pt`: optimizer/scheduler/RNG training state. No resume CLI is implied.
+- `history.json`, live loss PNG, `observables.npz` and regenerated case plots.
+
+Raw trajectories plus the best model permit new profile movies and predicted
+EP maps without rerunning simulation. Active maps can be reconstructed at the
+saved-frame interval; when sample_every > 1 the discarded intermediate fields
+cannot be recovered. The saved active increments retain solver-step integrated
+EP even in that case. Spatial maps and encoded movies are not precomputed.
+Production diagnostics omit the burn-in history; only its final fields are saved.
+
+`case_index.csv` maps each directory to g, ell, D and true/predicted EPR.
+`--plot-only` regenerates sweep recovery, per-case loss/branch averages, field
+fluctuation and branch temporal variance plots from saved data. Older runs
+can still render their original summaries but cannot recover missing fields.
+Keeping all production trajectories costs about 25.4 GB per default condition
+on disk, in addition to RAM and small evaluation/checkpoint files.
+
+```python
+import torch
+import numpy as np
+fields = torch.load('case_000/test_trajectory.pt', mmap=True, weights_only=True)
+evaluation = np.load('case_000/evaluation.npz')
+# Physical field: fields[member, frame, 0]; branch increments:
+branch_ep = evaluation['branch_ep_increments']
+```
+
+### Source-distance reference on saved KNEEP test trajectories
+
+New Lorentzian KNEEP fits automatically save `source_distance_reference.npz`
+and CSV plus `source_distance_vs_kneep.png` in each case. The whole-box solver
+convention decomposes g A_R dot A over all periodic Chebyshev shells (through
+n/2), independently of KNEEP max-distance. Nonlocal EPR and local lambda EPR
+are saved separately; combined_epr explicitly assigns the local term to R=0.
+No per-time source-shell series is retained: arrays contain per-member time
+averages, allowing ensemble means, SEM and regrouping of distance shells.
+These physical source shells and learned KNEEP branches have different meanings.
+
+For a previous run with retained test fields:
+
+```shell
+python scripts/lorentzian_reference.py --input results/lorentzian_g_saved --device cuda:0
+python scripts/lorentzian_reference.py --input results/lorentzian_g_saved --plot-only
+```
+
+This performs no simulation or fitting. It reconstructs midpoint EP from saved
+float32 endpoint fields in float64. At sample_every > 1 this is a coarse-interval
+estimate, not the fine-step active EP stored by the solver. Even at stride 1,
+field quantization can cause differences. Each batch checks that the nonlocal
+shell sum reconstructs the direct nonlocal EP. Ordinary KNEEP --plot-only also
+redraws reference comparison plots when the reference NPZ already exists.

@@ -163,15 +163,10 @@ def main(mode, argv=None):
     steady_dir = None
     if mode == "kneep_g":
         steady_dir = args.steady_dir
-        if args.plot_only and steady_dir is None:
-            info = json.loads((folder / "run.json").read_text(encoding="utf-8"))
-            steady_dir = info["steady_dir"]
-        steady_dir = Path(steady_dir or default_folder("steady_g", args.quick)).resolve()
+        steady_dir = Path(steady_dir).resolve() if steady_dir is not None else None
     if not args.plot_only:
         cases = conditions(args)
         params = [asdict(p) for p in cases]
-        if steady_dir is not None:
-            steady_reference(steady_dir, params, args.burn_steps)
         device = _device(args.device)
         devices = devices_for(device, args.num_gpus)
         if device.type == "cuda":

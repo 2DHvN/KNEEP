@@ -22,6 +22,7 @@ def simulate(p, args, device, members, seed, *, diagnostics=False, video=False, 
            if initial_field is None else initial_field.to(device).clone())
     rng = torch.Generator(device=device).manual_seed(seed)
     times, variance, areas = [], [], []
+    active_blocks = []
     frames = None
     if video:
         frames = torch.empty((members, args.production_steps // args.sample_every + 1,
@@ -53,12 +54,16 @@ def simulate(p, args, device, members, seed, *, diagnostics=False, video=False, 
         phase = "production" if production else "burn-in"
         description = f"[{device}] g={p.g:g} ell={p.ell:g} D={p.D:g} {label} {phase}"
         with tqdm(total=steps, desc=description, unit="step", mininterval=1., dynamic_ncols=True) as bar:
+            previous_ep = runner.ep.clone()
             for done in range(chunk, steps + 1, chunk):
                 runner.run()
                 if diagnostics and (done % args.diagnostic_every == 0 or done == steps):
                     observe(done + (args.burn_steps if production else 0), runner.phi)
                 if production and video and done % args.sample_every == 0:
                     frames[:, done // args.sample_every, 0].copy_(runner.phi)
+                    if measure_ep:
+                        active_blocks.append((runner.ep - previous_ep).cpu().numpy().copy())
+                        previous_ep.copy_(runner.ep)
                 if done % 10000 == 0 or done == steps:
                     if bool(runner.bad):
                         raise FloatingPointError(f"Unstable field at step {done}, g={p.g}, D={p.D}, ell={p.ell}")
@@ -67,7 +72,7 @@ def simulate(p, args, device, members, seed, *, diagnostics=False, video=False, 
     rate = runner.ep.cpu().numpy() / (args.production_steps * p.dt)
     if not np.isfinite(rate).all():
         raise FloatingPointError("Nonfinite midpoint EPR")
-    return frames, dict(reference_epr=rate, time=np.asarray(times),
+    return frames, dict(reference_epr=rate, active_ep_increments=np.asarray(active_blocks).T, time=np.asarray(times),
                         spatial_variance=np.asarray(variance), cluster_area=np.asarray(areas))
 
 
@@ -76,6 +81,7 @@ def fit_condition(folder, p, args, device, *, videos=None, reference=None, devic
         videos = []
         counts = (args.train_members, args.validation_members, args.test_members)
         burned = simulate(p, args, device, sum(counts), args.seed, burn_only=True, label="joint train+validation+test")
+        torch.save(burned.cpu(), folder / "burned_fields.pt")
         offset = 0
         for split, (members, steps) in enumerate(zip(counts, (args.train_steps, args.validation_steps, args.test_steps))):
             split_args = Namespace(**{**vars(args), "burn_steps": 0, "production_steps": steps})
@@ -83,11 +89,28 @@ def fit_condition(folder, p, args, device, *, videos=None, reference=None, devic
                                             video=True, measure_ep=(split == 2),
                                             initial_field=burned[offset:offset + members],
                                             label=("train", "validation", "test")[split])
+            split_name = ("train", "validation", "test")[split]
+            torch.save(frames, folder / f"{split_name}_trajectory.pt")
+            np.savez(folder / f"{split_name}_diagnostics.npz",
+                     spatial_variance=frames[:, :, 0].var(dim=(-2, -1), correction=0).numpy(),
+                     time=np.arange(frames.shape[1]) * p.dt * args.sample_every)
+            if split == 2:
+                np.savez(folder / "active_evaluation.npz",
+                         active_ep_increments=measurements["active_ep_increments"],
+                         active_epr=measurements["reference_epr"],
+                         interval_dt=p.dt * args.sample_every)
             videos.append(frames)
             offset += members
         del burned
         reference = measurements["reference_epr"]
     train, validation, test = videos
+    metadata = dict(format="lorentzian-retained-v1", physics=asdict(p),
+                    settings={k: str(v) if hasattr(v, '__fspath__') else v for k, v in vars(args).items()},
+                    trajectory_axes=["member", "frame", "channel", "y", "x"],
+                    frame_dt=p.dt * args.sample_every,
+                    reference="active midpoint EPR at every solver step; full production average",
+                    predicted="branch entropy increments at saved-frame intervals")
+    (folder / "data.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
     config = TrainingConfig(iterations=args.iterations, validate_every=min(args.iterations, args.validate_every),
                             train_batch_size=args.batch_size, train_micro_batch_size=args.microbatch,
                             validation_batch_size=args.evaluation_batch,
@@ -120,9 +143,14 @@ def fit_condition(folder, p, args, device, *, videos=None, reference=None, devic
             temporary.write_text(json.dumps(history, indent=2), encoding='utf-8')
             temporary.replace(target / 'history.json')
 
+    def save_last(state):
+        temporary = folder / "last.tmp.pt"
+        torch.save(state, temporary)
+        temporary.replace(folder / "last.pt")
+
     result = train_model(train, validation, config, model_seed=args.fit_seed, device=device,
                          n_components=1, max_distance=args.max_distance, hidden_channels=args.width,
-                         hidden_layers=args.depth, device_ids=device_ids, history_callback=update_history)
+                         hidden_layers=args.depth, device_ids=device_ids, history_callback=update_history, checkpoint_callback=save_last)
     if not math.isfinite(result.best_validation_loss):
         raise FloatingPointError("Nonfinite validation loss")
     scores = predict_epr_branch_increments(result, test, config.prediction_batch_size, device)
@@ -136,6 +164,15 @@ def fit_condition(folder, p, args, device, *, videos=None, reference=None, devic
                     model=dict(n_components=1, max_distance=args.max_distance,
                                hidden_channels=args.width, hidden_layers=args.depth)),
                folder / "best.pt")
+    np.savez(folder / "evaluation.npz", branch_ep_increments=scores,
+             predicted_epr=shells.sum(axis=1), branch_epr=shells,
+             active_epr=reference, frame_dt=p.dt * args.sample_every,
+             time=np.arange(1, test.shape[1]) * p.dt * args.sample_every)
     np.savez(folder / "observables.npz", shell_epr=shells,
              reference_epr=reference, iterations=result.history_iterations,
              train_loss=result.train_losses, validation_loss=result.validation_losses)
+
+    from utils.lorentzian_reference import compute_reference, render_reference
+    compute_reference(folder, device=device, batch_size=min(args.evaluation_batch, 32),
+                      lramb_root=args.lramb_root)
+    render_reference(folder)
