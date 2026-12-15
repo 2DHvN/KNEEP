@@ -565,7 +565,7 @@ these files. Live files remain available if a worker fails; they are monitoring
 artifacts, not resumable checkpoints.
 
 Single-run defaults are ell=4, g=-0.1. Both g-sweep commands default to ell=4
-and g=[-0.1,-0.08,-0.06,-0.04,-0.02,0]. For a matching reference and fit:
+and g=0.000 through 0.010 in steps of 0.001. For a matching reference and fit:
 
 ```shell
 python scripts/lorentzian_kneep_single.py --output results/lorentzian_single_matched

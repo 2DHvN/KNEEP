@@ -27,6 +27,10 @@ export MPLBACKEND=Agg OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
 srun --ntasks=1 bash -c '
     set -euo pipefail
     python=$1; mode=$2; shift 2
+    prefix=$("$python" -c "import sys; print(sys.prefix)")
+    if [[ -r "$prefix/lib/libstdc++.so.6" ]]; then
+        export LD_PRELOAD="$prefix/lib/libstdc++.so.6${LD_PRELOAD:+:$LD_PRELOAD}"
+    fi
     for arg in "$@"; do
         if [[ "$mode" != video && ( "$arg" == --plot || "$arg" == --plot-only ) ]]; then
             exec "$python" -u "scripts/lorentzian_${mode}.py" "$@"
