@@ -8,6 +8,7 @@ from models.lorentzian import Physics, LorentzianStepper, SourceDistanceEP
 
 
 @torch.inference_mode()
+@torch.backends.cudnn.flags(enabled=False)
 def compute_reference(folder, device="cpu", batch_size=32, lramb_root=None):
     folder = Path(folder)
     metadata = json.loads((folder / "data.json").read_text(encoding="utf-8"))
@@ -44,13 +45,14 @@ def compute_reference(folder, device="cpu", batch_size=32, lramb_root=None):
     # Explicit bookkeeping convention: attach the local lambda term to R=0.
     combined = nonlocal_epr.copy()
     combined[:,0] += local_epr
-    np.savez(folder / "source_distance_reference.npz", radius=decomposition.radii,
+    temporary = folder / "source_distance_reference.tmp.npz"
+    np.savez(temporary, radius=decomposition.radii,
              nonlocal_epr=nonlocal_epr, local_epr=local_epr, combined_epr=combined,
              total_epr=total, direct_nonlocal_epr=direct_ep/duration,
              frame_dt=spacing, duration=duration, max_reconstruction_residual=residual,
              convention="solver", region="whole_box", local_assignment="lambda term at R=0",
              input_precision="retained float32 fields evaluated in float64")
-    return folder / "source_distance_reference.npz"
+    return temporary.replace(folder / "source_distance_reference.npz")
 
 
 def render_reference(folder):

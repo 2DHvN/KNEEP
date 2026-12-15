@@ -14,6 +14,7 @@ from utils.training import TrainingConfig, predict_epr_branch_increments, train_
 
 
 @torch.inference_mode()
+@torch.backends.cudnn.flags(enabled=False)
 def simulate(p, args, device, members, seed, *, diagnostics=False, video=False, measure_ep=True, initial_field=None, burn_only=False, label="simulation"):
     stepper = LorentzianStepper(p, device, args.lramb_root)
     # tanh_droplet expects the optional mean-shift argument used by the older CLI.
@@ -171,8 +172,3 @@ def fit_condition(folder, p, args, device, *, videos=None, reference=None, devic
     np.savez(folder / "observables.npz", shell_epr=shells,
              reference_epr=reference, iterations=result.history_iterations,
              train_loss=result.train_losses, validation_loss=result.validation_losses)
-
-    from utils.lorentzian_reference import compute_reference, render_reference
-    compute_reference(folder, device=device, batch_size=min(args.evaluation_batch, 32),
-                      lramb_root=args.lramb_root)
-    render_reference(folder)

@@ -133,11 +133,20 @@ def _steady_batch(job, device):
     return data
 
 
+def _ensure_reference(destination, args, device):
+    from utils.lorentzian_reference import compute_reference
+    if (destination / "test_trajectory.pt").is_file() and not (destination / "source_distance_reference.npz").exists():
+        compute_reference(destination, device=device, batch_size=min(args.evaluation_batch, 32),
+                          lramb_root=args.lramb_root)
+
+
 def _case(job, device):
     i, p, args, mode, folder, batch_devices = job
     destination = folder / f"case_{i:03d}"
     print(f"[{device}] g={p.g:g}, ell={p.ell:g}, D={p.D:g}", flush=True)
     if destination.is_dir():
+        if mode != "steady_g":
+            _ensure_reference(destination, args, device)
         return
     with TemporaryDirectory(dir=folder) as temporary:
         pending = Path(temporary) / "case"
@@ -155,6 +164,8 @@ def _case(job, device):
             fit_condition(pending, p, args, device, device_ids=ids,
                           live_folder=folder / "live" / f"case_{i:03d}")
         pending.rename(destination)
+    if mode != "steady_g":
+        _ensure_reference(destination, args, device)
 
 
 def main(mode, argv=None):
