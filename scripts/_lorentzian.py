@@ -17,7 +17,7 @@ from utils.lorentzian_parallel import devices_for, dispatch, member_batches
 from utils.lorentzian_plots import render, steady_reference
 
 ROOT = Path(__file__).resolve().parents[1]
-G_GRID = [0.000, 0.001, 0.002, 0.003, 0.004, 0.005, 0.006, 0.007, 0.008, 0.009, 0.010]
+G_GRID = [0.000, 0.001, 0.002, 0.003, 0.004, 0.005, 0.006, 0.007]
 
 
 def parse_args(mode, argv):
